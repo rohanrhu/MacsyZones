@@ -23,7 +23,15 @@ var toLeaveElement: AXUIElement?
 var toLeaveSectionWindow: SectionWindow?
 var toLeaveGridRect: NSRect?
 
-var isFitting = false
+var isFitting = false {
+    didSet {
+        if isFitting {
+            startZoneDwellTimer()
+        } else {
+            stopZoneDwellTimer()
+        }
+    }
+}
 var isEditing = false
 var isQuickSnapping = false
 var isSnapResizing = false
@@ -276,6 +284,131 @@ var shakeMagnitudeCount: CGFloat = 0
 
 var justDidMouseUp = false
 
+// The order must not depend on the pointer position, otherwise cycling would jump around
+// while the pointer moves inside a stack of zones.
+func zoneIndicesContaining(_ point: CGPoint, frames: [CGRect]) -> [Int] {
+    frames.indices
+        .filter { index in
+            let frame = frames[index]
+            return point.x > frame.minX && point.x < frame.maxX && point.y > frame.minY && point.y < frame.maxY
+        }
+        .sorted { first, second in
+            let firstArea = frames[first].width * frames[first].height
+            let secondArea = frames[second].width * frames[second].height
+            return firstArea != secondArea ? firstArea < secondArea : first < second
+        }
+}
+
+func nextZoneInCycle(stack: [Int], current: Int?, step: Int) -> Int? {
+    guard !stack.isEmpty else { return nil }
+    guard let current = current, let position = stack.firstIndex(of: current) else {
+        return step > 0 ? stack.first : stack.last
+    }
+    return stack[(position + step + stack.count) % stack.count]
+}
+
+// The zones under the pointer that share one center, smallest first, while the pointer is on the
+// number circle those zones draw at that center. Zones with the same center tie under Center
+// Proximity, which is why only one of them could be reached (#118). Zones that merely overlap, or
+// that sit inside a larger zone with a different center, are never part of the stack.
+// The highlight strategy's pick cannot anchor the stack: for tied centers it depends on the list
+// order, which changes whenever a layout is saved. It only chooses between several stacks.
+func concentricZoneStack(at point: CGPoint, frames: [CGRect], preferring preferredPick: Int?) -> [Int] {
+    // Hand-drawn layouts are rarely centered to the point.
+    let centerTolerance: CGFloat = 10
+    // The number circle in SectionView is 100 pt wide.
+    let numberCircleRadius: CGFloat = 50
+
+    func center(_ index: Int) -> CGPoint { CGPoint(x: frames[index].midX, y: frames[index].midY) }
+
+    var stacks: [[Int]] = []
+    for index in zoneIndicesContaining(point, frames: frames) {
+        let zoneCenter = center(index)
+        if let stackIndex = stacks.firstIndex(where: {
+            hypot(center($0[0]).x - zoneCenter.x, center($0[0]).y - zoneCenter.y) <= centerTolerance
+        }) {
+            stacks[stackIndex].append(index)
+        } else {
+            stacks.append([index])
+        }
+    }
+
+    let candidates = stacks.filter { stack in
+        stack.count >= 2 && hypot(point.x - center(stack[0]).x, point.y - center(stack[0]).y) <= numberCircleRadius
+    }
+
+    if let preferredPick = preferredPick,
+       let preferredStack = candidates.first(where: { $0.contains(preferredPick) }) {
+        return preferredStack
+    }
+
+    // The stacks are already ordered by their innermost zone, so the first of the largest wins ties.
+    return candidates.reduce(nil as [Int]?) { best, stack in
+        stack.count > (best?.count ?? 0) ? stack : best
+    } ?? []
+}
+
+// Layout index of the zone picked by cycling. nil leaves the choice to the highlight strategy.
+var cycledZoneIndex: Int?
+
+func resetZoneCycle() {
+    cycledZoneIndex = nil
+}
+
+func validCycledZoneIndex(in stack: [Int]) -> Int? {
+    if let index = cycledZoneIndex, !stack.contains(index) {
+        resetZoneCycle()
+    }
+    return cycledZoneIndex
+}
+
+enum ZoneDwellAction {
+    case none
+    case step
+    case reset
+}
+
+// Decides when a pointer resting over stacked zones advances to the next zone. Pure: time and
+// pointer come in as arguments so the timing rules can be checked without a running drag.
+struct ZoneDwellCycler {
+    static let startDelay: TimeInterval = 0.3
+    static let stepInterval: TimeInterval = 0.8
+    // Hand tremor and trackpad jitter must not restart the dwell.
+    static let movementTolerance: CGFloat = 8
+
+    private var restPoint: CGPoint?
+    private var nextStepTime: TimeInterval = 0
+    private var hasStepped = false
+
+    mutating func reset() {
+        restPoint = nil
+        hasStepped = false
+    }
+
+    mutating func update(now: TimeInterval, pointer: CGPoint, stackCount: Int) -> ZoneDwellAction {
+        guard let anchor = restPoint,
+              hypot(pointer.x - anchor.x, pointer.y - anchor.y) <= ZoneDwellCycler.movementTolerance
+        else {
+            let didStep = hasStepped
+            restPoint = pointer
+            nextStepTime = now + ZoneDwellCycler.startDelay
+            hasStepped = false
+            return didStep ? .reset : .none
+        }
+
+        guard stackCount >= 2 else {
+            nextStepTime = now + ZoneDwellCycler.startDelay
+            return .none
+        }
+
+        guard now >= nextStepTime else { return .none }
+
+        nextStepTime = now + ZoneDwellCycler.stepInterval
+        hasStepped = true
+        return .step
+    }
+}
+
 func getHoveredSectionWindow() -> SectionWindow? {
     debugLog("getHoveredSectionWindow(): isFitting = \(isFitting)")
     var hoveredSectionWindow: SectionWindow?
@@ -352,17 +485,93 @@ func getHoveredSectionWindow() -> SectionWindow? {
                 }
             }
         }
+
+        let sectionWindows = userLayouts.currentLayout.layoutWindow.sectionWindows
+        let stack = zoneIndicesContaining(mouseLocation, frames: sectionWindows.map { zoneFrame(of: $0, on: focusedScreen) })
+        if let cycledIndex = validCycledZoneIndex(in: stack) {
+            hoveredSectionWindow = sectionWindows[cycledIndex]
+        }
     }
 
     for sectionWindow in userLayouts.currentLayout.layoutWindow.sectionWindows {
         sectionWindow.isHovered = (sectionWindow === hoveredSectionWindow)
     }
-    
+
     if let hoveredSectionWindow = hoveredSectionWindow {
         hoveredSectionWindow.window.orderFront(nil)
     }
-    
+
     return hoveredSectionWindow
+}
+
+private func zoneFrame(of sectionWindow: SectionWindow, on screen: NSScreen) -> CGRect {
+    let screenFrame = screen.frame
+    let bounds = sectionWindow.getBounds(for: screen)
+    return CGRect(x: screenFrame.origin.x + bounds.xPercentage * screenFrame.width,
+                  y: screenFrame.origin.y + bounds.yPercentage * screenFrame.height,
+                  width: bounds.widthPercentage * screenFrame.width,
+                  height: bounds.heightPercentage * screenFrame.height)
+}
+
+private var zoneDwellTimer: Timer?
+private var zoneDwellCycler = ZoneDwellCycler()
+private var zoneCycleStack: [Int] = []
+
+// Runs only while a window is being fitted, so it costs nothing the rest of the time.
+private func startZoneDwellTimer() {
+    guard zoneDwellTimer == nil else { return }
+
+    let timer = Timer(timeInterval: 0.05, repeats: true) { _ in tickZoneDwell() }
+    RunLoop.main.add(timer, forMode: .common)
+    zoneDwellTimer = timer
+}
+
+private func stopZoneDwellTimer() {
+    zoneDwellTimer?.invalidate()
+    zoneDwellTimer = nil
+    zoneDwellCycler.reset()
+    resetZoneCycle()
+}
+
+// While dragging a window: a pointer resting on the number circle of stacked zones cycles through
+// them by itself. Until it actually steps, this must not touch any window: layout windows are
+// created lazily and shown after a delay, so it only reads what is already on screen, and the
+// zone raised by getHoveredSectionWindow() stays untouched.
+private func tickZoneDwell() {
+    guard isFitting,
+          isMovingAWindow,
+          !isEditing,
+          !isQuickSnapping,
+          userLayouts.currentLayout.layoutType == .zone,
+          let layoutWindow = userLayouts.currentLayout.materializedLayoutWindow,
+          layoutWindow.isShown,
+          let focusedScreen = getFocusedScreen()
+    else {
+        zoneDwellCycler.reset()
+        return
+    }
+
+    let sectionWindows = layoutWindow.sectionWindows
+    let currentIndex = sectionWindows.firstIndex { $0.isHovered }
+
+    // The stack is fixed before cycling begins and kept while it runs, so it does not change
+    // when the cycled zone becomes the highlighted one.
+    if cycledZoneIndex == nil {
+        let frames = sectionWindows.map { zoneFrame(of: $0, on: focusedScreen) }
+        zoneCycleStack = concentricZoneStack(at: NSEvent.mouseLocation, frames: frames, preferring: currentIndex)
+    }
+
+    switch zoneDwellCycler.update(now: ProcessInfo.processInfo.systemUptime, pointer: NSEvent.mouseLocation, stackCount: zoneCycleStack.count) {
+    case .none:
+        break
+    case .reset:
+        resetZoneCycle()
+        _ = getHoveredSectionWindow()
+    case .step:
+        guard let nextIndex = nextZoneInCycle(stack: zoneCycleStack, current: currentIndex, step: 1) else { return }
+        cycledZoneIndex = nextIndex
+        _ = getHoveredSectionWindow()
+    }
 }
 
 func onWindowMoved(observer: AXObserver, element: AXUIElement, notification: CFString, title: String, position: CGPoint) {
@@ -372,7 +581,9 @@ func onWindowMoved(observer: AXObserver, element: AXUIElement, notification: CFS
         if let screen = getFocusedScreen(), screen != movingOnScreen {
             movingWindowInfo = (element: element, windowId: getWindowID(from: element) ?? 0)
             windowMovingOnScreen = screen
-            
+
+            resetZoneCycle()
+
             for layout in userLayouts.layouts.values {
                 if layout.layoutType == .zone {
                     layout.materializedLayoutWindow?.isShown = false
