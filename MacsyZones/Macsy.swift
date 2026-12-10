@@ -245,13 +245,14 @@ func onObserverNotification(observer: AXObserver, element: AXUIElement, notifica
         var pid: pid_t = 0
         guard AXUIElementGetPid(element, &pid) == .success else { return }
         Task { @MainActor in
-            WindowObserverManager.shared.observeWindow(pid: pid, element: element)
+            WindowObserverManager.shared.observeCreatedWindow(pid: pid, element: element)
         }
 
     case kAXUIElementDestroyedNotification:
         var pid: pid_t = 0
+        let registeredWindowID = refcon.map { UInt32(UInt(bitPattern: $0)) }
         guard AXUIElementGetPid(element, &pid) == .success,
-              let windowID = getWindowID(from: element)
+              let windowID = registeredWindowID ?? getWindowID(from: element)
         else { return }
         Task { @MainActor in
             WindowObserverManager.shared.forgetWindow(pid: pid, windowID: windowID)

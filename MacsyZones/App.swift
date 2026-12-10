@@ -170,8 +170,11 @@ final class WindowObserverManager {
         let windowID = getWindowID(from: element)
         if let windowID, entry.observedWindowIDs.contains(windowID) { return }
 
+        // A destroyed element no longer reports its window ID, so the callback gets it via refcon.
+        let windowIDRefcon = windowID.flatMap { UnsafeMutableRawPointer(bitPattern: UInt($0)) }
+
         let movedStatus = AXObserverAddNotification(entry.observer, element, kAXWindowMovedNotification as CFString, nil)
-        let destroyedStatus = AXObserverAddNotification(entry.observer, element, kAXUIElementDestroyedNotification as CFString, nil)
+        let destroyedStatus = AXObserverAddNotification(entry.observer, element, kAXUIElementDestroyedNotification as CFString, windowIDRefcon)
 
         func isRegistered(_ status: AXError) -> Bool {
             status == .success || status == .notificationAlreadyRegistered
@@ -187,6 +190,15 @@ final class WindowObserverManager {
             entry.observedWindowIDs.insert(windowID)
             entries[pid] = entry
         }
+    }
+
+    // Apps that hide their window on close (Electron) re-show it under the same window ID,
+    // but the close already dropped our registrations, so a cached ID must not skip it.
+    func observeCreatedWindow(pid: pid_t, element: AXUIElement) {
+        if let windowID = getWindowID(from: element) {
+            forgetWindow(pid: pid, windowID: windowID)
+        }
+        observeWindow(pid: pid, element: element)
     }
 
     private func scheduleObserveRetry(pid: pid_t, element: AXUIElement, attempt: Int) {
