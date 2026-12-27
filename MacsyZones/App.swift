@@ -254,6 +254,16 @@ final class WindowObserverManager {
         }
     }
 
+    // The window ID can outlive the Accessibility element. Re-register just
+    // this window after a confirmed drag with no movement notification.
+    func refreshMovement(pid: pid_t, element: AXUIElement, windowID: UInt32) {
+        if let entry = entries[pid], entry.observedWindowIDs.contains(windowID) {
+            AXObserverRemoveNotification(entry.observer, element, kAXWindowMovedNotification as CFString)
+            forgetWindow(pid: pid, windowID: windowID)
+        }
+        observeWindow(pid: pid, element: element)
+    }
+
     func forgetWindow(pid: pid_t, windowID: UInt32) {
         guard var entry = entries[pid] else { return }
         entry.observedWindowIDs.remove(windowID)
@@ -699,6 +709,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, Sen
                     }
                 }
                 
+                // The pointer may have stopped before the snap key was pressed.
+                if event.type == .flagsChanged && event.modifierFlags.contains(snapKey) && !isMovingAWindow {
+                    DispatchQueue.main.async { DragRecovery.shared.moved() }
+                }
                 if event.modifierFlags.contains(snapKey) && !isFitting && isMovingAWindow {
                     snapKeyUsed = true
                     setIsFitting(true)
