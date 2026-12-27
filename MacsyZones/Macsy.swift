@@ -124,9 +124,16 @@ func getWindowUnderMouse() -> (element: AXUIElement, windowId: UInt32)? {
     return nil
 }
 
-func onMouseDown(event: NSEvent) {
+@MainActor func onMouseDown(event: NSEvent) {
     draggedWindowElement = nil
     draggedWindowInitialPosition = nil
+    if !isEditing && !isSnapResizing && !isQuickSnapping {
+        toLeaveElement = nil
+        toLeaveSectionWindow = nil
+        toLeaveGridRect = nil
+        windowMovingOnScreen = nil
+    }
+    DragRecovery.shared.begin(event)
 
     if let preferredLayoutName = spaceLayoutPreferences.getCurrent() {
         userLayouts.currentLayoutName = preferredLayoutName
@@ -233,11 +240,8 @@ func onObserverNotification(observer: AXObserver, element: AXUIElement, notifica
         }
 
         Task { @MainActor in
-            onWindowMoved(observer: observer,
-                          element: element,
-                          notification: notification,
-                          title: "",
-                          position: position)
+            DragRecovery.shared.receivedMove(for: element)
+            onWindowMoved(element: element, position: position)
         }
 
     case kAXWindowCreatedNotification:
@@ -365,7 +369,7 @@ func getHoveredSectionWindow() -> SectionWindow? {
     return hoveredSectionWindow
 }
 
-func onWindowMoved(observer: AXObserver, element: AXUIElement, notification: CFString, title: String, position: CGPoint) {
+func onWindowMoved(element: AXUIElement, position: CGPoint) {
     guard macsyReady.isReady else { return }
 
     if let movingOnScreen = windowMovingOnScreen {
@@ -952,10 +956,12 @@ func getFocusedWindowAXUIElement() -> AXUIElement? {
     return focusedWindow as! AXUIElement?
 }
 
-func onMouseDragged(event: NSEvent) {
+@MainActor func onMouseDragged(event: NSEvent) {
+    DragRecovery.shared.moved()
 }
 
-func onMouseUp(event: NSEvent) {
+@MainActor func onMouseUp(event: NSEvent) {
+    DragRecovery.shared.end()
     guard macsyReady.isReady else { return }
 
     // Hide the layout switcher regardless of mode (actualMode or directMode).
