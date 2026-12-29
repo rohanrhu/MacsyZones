@@ -838,9 +838,7 @@ struct Main: View {
                return Alert(
                   title: Text("Window Cycling"),
                   message: Text("""
-                      Window cycling allows you to quickly switch between multiple windows within the same zone.
-                      
-                      When you have multiple windows placed in the same zone, you can use the configured shortcuts to cycle through them.
+                      Window cycling allows you to quickly switch between multiple windows within the same zone, using the configured shortcuts.
                       
                       • Cycle Forward: Brings the next window in the zone to the front
                       • Cycle Backward: Brings the previous window in the zone to the front
@@ -872,7 +870,7 @@ struct Main: View {
                 return Alert(
                     title: Text("Per-desktop layouts"),
                     message: Text("""
-                        If you enable this option, MacsyZones will remember your preffered/selected layout for each macOS workspace (virtual desktop) / screen pair.
+                        If you enable this option, MacsyZones will remember your preferred/selected layout for each macOS workspace (virtual desktop) / screen pair.
                     
                         Enjoy! 🥳
                     """),
